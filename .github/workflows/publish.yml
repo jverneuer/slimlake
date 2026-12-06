@@ -1,0 +1,40 @@
+name: publish
+
+# Publish slimlake to npm when a PR merges to main. The version is bumped in
+# the PR (package.json), so every merge publishes exactly that version; the
+# guard below skips a merge that did not change the version.
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write # npm trusted publishing (OIDC)
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: publish
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          registry-url: https://registry.npmjs.org
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+      - name: Publish (skip when the version is already on npm)
+        run: |
+          VERSION="$(node -p 'require("./package.json").version')"
+          if npm view "slimlake@${VERSION}" version >/dev/null 2>&1; then
+            echo "slimlake@${VERSION} is already published — nothing to do."
+          else
+            npm publish
+          fi
