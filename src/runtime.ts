@@ -6,8 +6,10 @@
 
 import type {
   Dag,
+  DatasetSpec,
   Materialization,
   RunContext,
+  RunEventInput,
   Transformation,
 } from './core.js';
 import { AssertionError, SchemaError } from './errors.js';
@@ -76,22 +78,30 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function emitFailure(
+async function emitBestEffort(
   ctx: RunContext,
-  job: { namespace: string; name: string },
-  error: unknown,
+  event: RunEventInput,
 ): Promise<void> {
   try {
-    await ctx.emit({
-      eventType: 'FAIL',
-      runId: ctx.runId,
-      ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
-      job,
-      errorMessage: errorMessage(error),
-    });
+    await ctx.emit(event);
   } catch {
-    // Lineage must never mask the original failure.
+    // Lineage must never mask the run or its failure.
   }
+}
+
+function jobOf(transformation: Transformation<unknown, unknown>): {
+  namespace: string;
+  name: string;
+} {
+  return { namespace: 'slimlake', name: transformation.id };
+}
+
+function inputDatasets(transformation: Transformation<unknown, unknown>): DatasetSpec[] {
+  return transformation.inputs.map((asset) => assetToDataset(asset));
+}
+
+function outputDatasets(transformation: Transformation<unknown, unknown>): DatasetSpec[] {
+  return [assetToDataset(transformation.output)];
 }
 
 /**
@@ -105,8 +115,18 @@ export async function runTransformation<I, O>(
   ctx: RunContext,
   deps: RuntimeDependencies | undefined = undefined,
 ): Promise<O> {
-  const job = { namespace: 'slimlake', name: transformation.id };
+  const job = jobOf(transformation);
   try {
+    // OpenLineage requires exactly one START per run, best-effort.
+    await emitBestEffort(ctx, {
+      eventType: 'START',
+      runId: ctx.runId,
+      ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
+      job,
+      inputs: inputDatasets(transformation),
+      outputs: outputDatasets(transformation),
+    });
+
     const inputAsset = transformation.inputs[0];
     validateInput(inputAsset?.schema, input);
 
@@ -141,17 +161,26 @@ export async function runTransformation<I, O>(
     const materialization = await publishRows(transformation.output, rows, ctx, deps?.publish);
     await ctx.recordMaterialization(materialization);
 
-    await ctx.emit({
+    await emitBestEffort(ctx, {
       eventType: 'COMPLETE',
       runId: ctx.runId,
       ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
       job,
-      outputs: [assetToDataset(transformation.output)],
+      inputs: inputDatasets(transformation),
+      outputs: outputDatasets(transformation),
     });
 
     return value;
   } catch (error) {
-    await emitFailure(ctx, job, error);
+    await emitBestEffort(ctx, {
+      eventType: 'FAIL',
+      runId: ctx.runId,
+      ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
+      job,
+      inputs: inputDatasets(transformation),
+      outputs: outputDatasets(transformation),
+      errorMessage: errorMessage(error),
+    });
     throw error;
   }
 }

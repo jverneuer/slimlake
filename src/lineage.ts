@@ -13,7 +13,7 @@ import { parseS3Uri } from './uri.js';
 
 export const OPENLINEAGE_SCHEMA_URL =
   'https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/RunEvent';
-export const OPENLINEAGE_PRODUCER = 'https://github.com/slimlake/slimlake';
+export const OPENLINEAGE_PRODUCER = 'https://github.com/jverneuer/slimlake';
 export const PARENT_RUN_FACET_SCHEMA_URL =
   'https://openlineage.io/spec/facets/1-0-0/ParentRunFacet.json#/$defs/ParentRunFacet';
 export const JOB_TYPE_FACET_SCHEMA_URL =

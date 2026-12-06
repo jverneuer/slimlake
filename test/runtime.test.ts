@@ -106,8 +106,13 @@ describe('runTransformation', () => {
     expect(materializations[0]?.assetId).toBe('curated');
     expect(materializations[0]?.schemaVersion).toBe('3');
     expect(s3.puts).toBe(1);
-    expect(transport.events.map((event) => event.eventType)).toEqual(['COMPLETE']);
+    expect(transport.events.map((event) => event.eventType)).toEqual(['START', 'COMPLETE']);
     expect(transport.events[0]?.job.name).toBe('enrich');
+    // START carries both the declared inputs and the output, per the OpenLineage spec.
+    expect(transport.events[0]?.inputs.map((d) => d.name)).toEqual(['raw']);
+    expect(transport.events[0]?.outputs.map((d) => d.name)).toEqual(['curated']);
+    expect(transport.events[1]?.inputs.map((d) => d.name)).toEqual(['raw']);
+    expect(transport.events[1]?.outputs.map((d) => d.name)).toEqual(['curated']);
   });
 
   it('throws a failing assertion and never publishes', async () => {
@@ -123,8 +128,8 @@ describe('runTransformation', () => {
     );
     expect(s3.puts).toBe(0);
     expect(materializations).toHaveLength(0);
-    expect(transport.events.map((event) => event.eventType)).toEqual(['FAIL']);
-    expect(transport.events[0]?.errorMessage?.message).toContain('rows-non-empty');
+    expect(transport.events.map((event) => event.eventType)).toEqual(['START', 'FAIL']);
+    expect(transport.events[1]?.errorMessage?.message).toContain('rows-non-empty');
   });
 
   it('validates the output and never publishes', async () => {
@@ -137,7 +142,7 @@ describe('runTransformation', () => {
       SchemaError,
     );
     expect(s3.puts).toBe(0);
-    expect(transport.events.map((event) => event.eventType)).toEqual(['FAIL']);
+    expect(transport.events.map((event) => event.eventType)).toEqual(['START', 'FAIL']);
   });
 
   it('validates the input before executing', async () => {
@@ -156,7 +161,7 @@ describe('runTransformation', () => {
     );
     expect(executed).toBe(false);
     expect(s3.puts).toBe(0);
-    expect(transport.events.map((event) => event.eventType)).toEqual(['FAIL']);
+    expect(transport.events.map((event) => event.eventType)).toEqual(['START', 'FAIL']);
   });
 
   it('validates every row of an array input', async () => {
