@@ -1,6 +1,6 @@
 {
   "name": "slimlake",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A lean, opinionated framework for lake pipelines: typed assets, additive schema evolution, materialization records, OpenLineage lineage, idempotent S3 publish, retry and data-quality assertions.",
   "license": "MIT",
   "public": true,

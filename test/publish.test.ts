@@ -92,6 +92,29 @@ describe('publishRows', () => {
     expect([...s3.objects.keys()][0]).toContain('raw/dt=2026-01-02/part-');
   });
 
+  it('groups a multi-partition output into one object per partition', async () => {
+    const s3 = new FakeS3();
+    const partitioned = asset({ partition: ['dt'] });
+    const materialization = await publishRows(
+      partitioned,
+      [
+        { dt: '2026-01-02', value: 1 },
+        { dt: '2026-01-03', value: 2 },
+        { dt: '2026-01-02', value: 3 },
+      ],
+      ctx(),
+      { s3 },
+    );
+
+    expect(s3.puts).toBe(2);
+    const keys = [...s3.objects.keys()];
+    expect(keys.some((key) => key.includes('raw/dt=2026-01-02/part-'))).toBe(true);
+    expect(keys.some((key) => key.includes('raw/dt=2026-01-03/part-'))).toBe(true);
+    // a multi-partition materialization carries no single partition
+    expect(materialization.partition).toBeUndefined();
+    expect(materialization.rows).toBe(3);
+  });
+
   it('reports rows, bytes, schema version and digest', async () => {
     const s3 = new FakeS3();
     const withSchema = asset({ schema: schema({ version: '7', columns: [{ name: 'id', type: 'number' }] }) });

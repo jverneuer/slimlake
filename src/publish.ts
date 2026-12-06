@@ -125,7 +125,42 @@ export function partitionSegment(
 }
 
 /**
- * Write `rows` to the asset URI and return the materialization record.
+ * Group rows by the asset's partition columns. A transformation whose output
+ * spans several partitions (e.g. one site over a date window, partitioned by
+ * `data_date`) writes ONE object per partition, each keyed by its own digest.
+ */
+export function groupByPartition(
+  asset: Asset,
+  rows: readonly unknown[],
+): Map<string, readonly unknown[]> {
+  const columns = asset.partition ?? [];
+  if (columns.length === 0 || rows.length === 0) return new Map([['', rows]]);
+  const groups = new Map<string, unknown[]>();
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null || Array.isArray(row)) {
+      throw new Error('partition column values require object rows');
+    }
+    const record = row as Record<string, unknown>;
+    const parts: string[] = [];
+    for (const column of columns) {
+      const value: unknown = record[column];
+      if (value === undefined) {
+        throw new Error(`partition column "${column}" is missing from a row`);
+      }
+      parts.push(`${column}=${String(value)}`);
+    }
+    const key = parts.join('/');
+    const existing = groups.get(key);
+    if (existing === undefined) groups.set(key, [row]);
+    else existing.push(row);
+  }
+  return groups;
+}
+
+/**
+ * Write `rows` to the asset URI and return the materialization record. Rows are
+ * grouped by partition (see {@link groupByPartition}) so a multi-partition
+ * output lands as one object per partition.
  *
  * W1 limitation: every format is written as JSONL. `parquet` assets use the
  * `.parquet` extension so downstream readers can route on it, but the bytes
@@ -139,30 +174,32 @@ export async function publishRows(
   deps: PublishDependencies | undefined = undefined,
 ): Promise<Materialization> {
   const port = deps?.s3 ?? getDefaultPort();
+  const { bucket, prefix } = parseS3Uri(asset.uri);
+  const groups = groupByPartition(asset, rows);
   const canonical = canonicalRows(rows);
   const digest = createHash('sha256').update(canonical, 'utf8').digest('hex');
-  const partition = partitionSegment(asset, rows);
-  const { bucket, prefix } = parseS3Uri(asset.uri);
-  const key = buildObjectKey(prefix, partition, digest, asset.format);
 
-  const existing = await port.headObject({ bucket, key });
-  if (!existing.found) {
-    await port.putObject({
-      bucket,
-      key,
-      body: canonical,
-      contentType: 'application/x-ndjson',
-    });
+  let bytes = 0;
+  for (const [partition, group] of groups) {
+    const groupCanonical = canonicalRows(group);
+    const groupDigest = createHash('sha256').update(groupCanonical, 'utf8').digest('hex');
+    const key = buildObjectKey(prefix, partition === '' ? undefined : partition, groupDigest, asset.format);
+    const existing = await port.headObject({ bucket, key });
+    if (!existing.found) {
+      await port.putObject({ bucket, key, body: groupCanonical, contentType: 'application/x-ndjson' });
+    }
+    bytes += Buffer.byteLength(groupCanonical, 'utf8');
   }
 
+  const single = groups.size === 1 ? [...groups.keys()][0] : undefined;
   return {
     runId: ctx.runId,
     assetId: asset.id,
     schemaVersion: asset.schema?.version ?? '0.0.0',
     rows: rows.length,
-    bytes: Buffer.byteLength(canonical, 'utf8'),
+    bytes,
     digest,
     publishedAt: new Date().toISOString(),
-    ...(partition === undefined ? {} : { partition }),
+    ...(single === undefined || single === '' ? {} : { partition: single }),
   };
 }
