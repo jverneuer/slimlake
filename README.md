@@ -1,0 +1,258 @@
+# slimlake
+
+A lean, opinionated framework for lake pipelines. Slim to use (a handful of
+types), real machinery underneath:
+
+- **typed assets** — every input and output carries a schema;
+- **schema validation** — rows are checked before they enter and before they
+  leave a transformation;
+- **additive-only evolution** — the only legal schema change is adding a
+  nullable column;
+- **materialization records** — rows, bytes, digest, schema version, partition;
+- **run / parent-run ids** — every execution and event is attributable;
+- **OpenLineage lineage** — spec `2-0-2` `RunEvent` JSON to S3;
+- **idempotent S3 publish** — the key is a pure function of coordinates,
+  partition and content digest, so a re-run is a no-op;
+- **retry** — fixed or exponential backoff around the transformation body;
+- **data-quality assertions** — `ctx.assert` throws and stops the publish.
+
+Workers are AWS Lambda **Event Functions** (W1) and **Web Functions**; the same
+transformation code runs in both.
+
+## Install
+
+```bash
+npm install slimlake
+```
+
+Node.js 20+.
+
+## Worked example
+
+```ts
+import { createRunContext, createStore, NoopTransport, runDag, schema } from 'slimlake';
+import type { Asset, Dag, Transformation } from 'slimlake';
+
+const raw = schema({
+  version: '1',
+  columns: [
+    { name: 'id', type: 'number' },
+    { name: 'amount', type: 'number' },
+  ],
+});
+
+// Adding a nullable column is additive; removing or retyping is rejected.
+const curated = schema({
+  version: '2',
+  columns: [
+    { name: 'id', type: 'number' },
+    { name: 'amount', type: 'number' },
+    { name: 'currency', type: 'string', nullable: true },
+    // Partition columns live in the rows; the framework reads them to build
+    // the object key (`.../dt=2026-12-06/part-<digest>.jsonl`).
+    { name: 'dt', type: 'string', nullable: true },
+  ],
+});
+
+type RawRow = { id: number; amount: number };
+type CuratedRow = RawRow & { currency: string; dt: string };
+
+const rawAsset: Asset = {
+  id: 'raw',
+  uri: 's3://my-bucket/lake/raw',
+  format: 'jsonl',
+  location: 'lake',
+  schema: raw,
+};
+
+const curatedAsset: Asset = {
+  id: 'curated',
+  uri: 's3://my-bucket/lake/curated',
+  format: 'jsonl',
+  location: 'lake',
+  partition: ['dt'],
+  schema: curated,
+};
+
+const enrich: Transformation<RawRow[], CuratedRow[]> = {
+  id: 'enrich',
+  inputs: [rawAsset],
+  output: curatedAsset,
+  retry: { attempts: 3, backoff: 'exp', delayMs: 100 },
+  async execute(rows, ctx) {
+    ctx.assert({ id: 'non-empty', ok: rows.length > 0, detail: 'no rows' });
+    return rows.map((row) => ({ ...row, currency: 'EUR', dt: '2026-12-06' }));
+  },
+};
+
+const dag: Dag = { id: 'enrich-dag', steps: [enrich] };
+
+const store = createStore(); // in-memory; pass { dynamoTable: 'slimlake-runs' } in prod
+const runId = 'run-2026-12-06-0001';
+const startedAt = new Date().toISOString();
+await store.recordRun({ runId, jobId: dag.id, status: 'RUNNING', startedAt, attempt: 1 });
+
+const ctx = createRunContext({
+  runId,
+  attempt: 1,
+  startedAt,
+  transport: new NoopTransport(), // or new S3LineageTransport({ bucket })
+  recordMaterialization: (m) => store.recordMaterialization(m),
+});
+
+const result = await runDag(dag, [{ id: 1, amount: 10 }], ctx);
+await store.recordRun({ runId, jobId: dag.id, status: 'COMPLETE', startedAt, attempt: 1 });
+console.log(result); // [{ id: 1, amount: 10, currency: 'EUR', dt: '2026-12-06' }]
+```
+
+With no `publish` dependency injected, `runDag` publishes through
+`@aws-sdk/client-s3` and therefore needs AWS credentials and a real `s3://`
+URI. Tests and local scripts inject a fake port (see
+[Testing](#testing-with-fakes)).
+
+## Public API
+
+### Types (`core.ts`)
+
+```ts
+interface Column { name: string; type: string; nullable: boolean; description?: string }
+interface Schema { version: string; columns: Column[]; compatibility: 'additive' }
+interface Asset<T = unknown> {
+  id: string; uri: string; schema?: Schema;
+  format: 'jsonl' | 'parquet' | 'iceberg';
+  partition?: string[]; location: 'lake' | 'staging' | 'external';
+}
+interface Materialization {
+  runId: string; assetId: string; schemaVersion: string; partition?: string;
+  rows: number; bytes: number; digest: string; publishedAt: string;
+}
+interface RunContext {
+  runId: string; parentRunId?: string; attempt: number; startedAt: string;
+  emit(event: RunEventInput): Promise<void>;
+  recordMaterialization(m: Materialization): Promise<void>;
+  assert(check: DataQualityCheck): void; // throws AssertionError on failure
+}
+interface RetryPolicy { attempts: number; backoff: 'fixed' | 'exp'; delayMs?: number }
+interface Transformation<I = unknown, O = unknown> {
+  id: string; inputs: Asset[]; output: Asset<O>;
+  worker?: 'event' | 'web'; retry?: RetryPolicy;
+  execute(input: I, ctx: RunContext): Promise<O>;
+}
+interface Dag { id: string; steps: Transformation[] }
+interface DataQualityCheck { id: string; ok: boolean; detail?: string }
+```
+
+### Schemas (`schema.ts`)
+
+- `schema({ version, columns })` — DSL; `nullable` defaults to `false`.
+- `validateRows(schema, rows)` — returns `{ ok: true }` or
+  `{ ok: false, errors }`. Unknown columns, missing/null values in
+  non-nullable columns and type mismatches are all reported.
+- `checkCompatibility(prev, next)` — additive-only: adding a nullable column
+  is `ok`; remove, rename, type change and nullability change are errors.
+- `toGlueDdl(asset)` — `CREATE EXTERNAL TABLE` DDL.
+- `toParquetSchema(asset)` — `{ type: 'struct', fields: [...] }`.
+
+### Publishing (`publish.ts`)
+
+`publishRows(asset, rows, ctx, deps?)` writes to the asset URI and returns a
+`Materialization`. The key is deterministic:
+
+```
+<s3 prefix>/<partition values>/part-<sha256>.jsonl
+```
+
+The digest is the sha256 of the canonical rows (object keys sorted). A
+repeat publish of the same rows finds the existing object with `HeadObject` and
+skips the write.
+
+### Lineage (`lineage.ts`)
+
+- `buildRunEvent(input)` — a spec `2-0-2` `RunEvent` object:
+  `eventTime`, `producer`, `schemaURL`, `run.runId`, `run.facets.parent`
+  (when `parentRunId` is set), `job.namespace/name`, `job.facets.jobType`,
+  and `inputs`/`outputs` datasets (`namespace: s3://<bucket>`, `name: <prefix>`).
+- `S3LineageTransport` — writes
+  `s3://<bucket>/lake/lineage/dt=<date>/<runId>-<eventType>.json`.
+- `NoopTransport`, `CompositeTransport`.
+
+### Store (`store.ts`)
+
+```ts
+const store = createStore();                                  // in-memory
+const store = createStore({ dynamoTable: 'slimlake-runs' });  // DynamoDB
+const store = createStore({ s3Bucket: 'my-bucket' });         // + S3 lineage
+```
+
+`recordRun`, `recordMaterialization`, `listRuns({ status?, jobId?, limit? })`,
+`getRun(runId)`. The DynamoDB layout is `pk RUN#<runId>` / `sk META` for run
+metadata and `sk MAT#<assetId>#<partition>` for materializations, with
+`GSI1 JOB#<jobId>` and `GSI2 STATUS#<status>` (both sorted by `startedAt`).
+
+### Runtime (`runtime.ts`)
+
+- `runTransformation(t, input, ctx, deps?)` — validate input → execute with
+  retry → validate output → publish → record materialization → emit
+  `COMPLETE`/`FAIL`.
+- `runDag(dag, input, ctx, deps?)` — topological order over `dag.steps`,
+  feeding outputs to downstream inputs.
+- `createRunContext(...)` — build a `RunContext`.
+- `topologicalOrder(dag)` — exposed for the CLI and tests.
+
+### Workers (`workers/`)
+
+```ts
+import { toLambdaHandler } from 'slimlake';
+export const handler = toLambdaHandler(dag, store);
+
+import { toWebHandler, startWebServer } from 'slimlake';
+// Lambda Web Function: bind to AWS_LAMBDA_HTTP_ENDPOINT
+startWebServer(dag, store);
+// or use the listener directly
+const server = http.createServer(toWebHandler(dag, store));
+```
+
+`POST /run` with `{ "input": ..., "runId"?: ..., "parentRunId"?: ... }` runs the
+DAG; `GET /health` reports the endpoint. The Lambda adapter accepts an API
+Gateway v2 / Function URL event and returns `{ statusCode, body }`.
+
+### Errors (`errors.ts`)
+
+`SchemaError`, `AssertionError`, `LineageError`.
+
+## CLI
+
+```bash
+slimlake validate <fixture.json> --schema <schema.json>
+slimlake plan <dag.module>
+slimlake run <dag.module> --input <json>
+```
+
+`plan` prints the topological order; `run` executes the DAG and prints the
+output plus materializations. `validate` exits `1` and prints every row error
+when the fixture does not match.
+
+## Testing with fakes
+
+No AWS calls are needed in tests: inject an `S3ObjectPort` and a
+`LineageTransport`, and use the in-memory store.
+
+```ts
+const s3: S3ObjectPort = {
+  async headObject({ bucket, key }) { return { found: false }; },
+  async putObject({ bucket, key, body }) { /* record */ },
+};
+await runTransformation(t, input, ctx, { publish: { s3 }, sleep: async () => {} });
+```
+
+## W1 limitations
+
+- Every format is written as JSONL. `parquet` assets use the `.parquet`
+  extension so readers can route on it, but the bytes are JSONL until a real
+  Parquet writer lands; `iceberg` assets are written as JSONL staging files.
+- `toParquetSchema` is a schema description, not a writer.
+- No CDK/infra and no npm publish yet; this is the library surface only.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
