@@ -58,10 +58,19 @@ export class NoopCatalogPort implements GlueCatalogPort {
   async updateTable(): Promise<void> {}
 }
 
-function isTableNotFound(error: unknown): boolean {
+/**
+ * Glue reports a missing table as `EntityNotFoundException` (NOT
+ * `TableNotFoundException` — that is a different API's error). A 404 is
+ * accepted too so a proxied/http client behaves the same.
+ */
+export function isTableNotFound(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const record = error as { name?: unknown; $metadata?: { httpStatusCode?: unknown } };
-  return record.name === 'TableNotFoundException' || record.$metadata?.httpStatusCode === 404;
+  return (
+    record.name === 'EntityNotFoundException' ||
+    record.name === 'TableNotFoundException' ||
+    record.$metadata?.httpStatusCode === 404
+  );
 }
 
 function createDefaultGluePort(): GlueCatalogPort {

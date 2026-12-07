@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ensureTable, NoopCatalogPort, schema, toGlueTableInput } from '../src/index.js';
+import { ensureTable, isTableNotFound, NoopCatalogPort, schema, toGlueTableInput } from '../src/index.js';
 import type { Asset, GlueCatalogPort, TableInput } from '../src/index.js';
 
 class FakeGlue implements GlueCatalogPort {
@@ -161,6 +161,18 @@ describe('toGlueTableInput', () => {
     expect(input.StorageDescriptor?.SerdeInfo?.SerializationLibrary).toBe(
       'org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe',
     );
+  });
+});
+
+describe('isTableNotFound', () => {
+  it('recognises Glue\'s EntityNotFoundException (the real GetTable error)', () => {
+    // Proven live: Glue throws EntityNotFoundException, not TableNotFoundException.
+    expect(isTableNotFound({ name: 'EntityNotFoundException' })).toBe(true);
+    expect(isTableNotFound({ name: 'TableNotFoundException' })).toBe(true);
+    expect(isTableNotFound({ $metadata: { httpStatusCode: 404 } })).toBe(true);
+    expect(isTableNotFound({ name: 'AccessDeniedException' })).toBe(false);
+    expect(isTableNotFound(new Error('nope'))).toBe(false);
+    expect(isTableNotFound(undefined)).toBe(false);
   });
 });
 
