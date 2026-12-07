@@ -4,6 +4,7 @@
 
 export * from './core.js';
 export * from './errors.js';
+export * from './catalog.js';
 export * from './schema.js';
 export * from './validate.js';
 export * from './publish.js';

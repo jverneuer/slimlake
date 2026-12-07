@@ -27,6 +27,13 @@ export interface Asset<T = unknown> {
   format: 'jsonl' | 'parquet' | 'iceberg';
   partition?: string[];
   location: 'lake' | 'staging' | 'external';
+  /**
+   * The Glue database the published dataset is registered in. Optional: when
+   * omitted the catalog derives it from the URI (the last-but-one prefix
+   * segment, see `glueTable`). Set it when the lake tables live in a named
+   * database that the URI does not carry (e.g. `str_analytics_production`).
+   */
+  database?: string;
 }
 
 export interface Materialization {

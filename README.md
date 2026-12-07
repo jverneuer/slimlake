@@ -13,6 +13,8 @@ types), real machinery underneath:
 - **OpenLineage lineage** — spec `2-0-2` `RunEvent` JSON to S3;
 - **idempotent S3 publish** — the key is a pure function of coordinates,
   partition and content digest, so a re-run is a no-op;
+- **Glue catalog registration** — a published dataset automatically gets a
+  Glue table, kept in sync as the schema grows;
 - **retry** — fixed or exponential backoff around the transformation body;
 - **data-quality assertions** — `ctx.assert` throws and stops the publish.
 
@@ -121,6 +123,7 @@ interface Asset<T = unknown> {
   id: string; uri: string; schema?: Schema;
   format: 'jsonl' | 'parquet' | 'iceberg';
   partition?: string[]; location: 'lake' | 'staging' | 'external';
+  database?: string;   // Glue database; defaults to the URI-derived one
 }
 interface Materialization {
   runId: string; assetId: string; schemaVersion: string; partition?: string;
@@ -166,6 +169,40 @@ The digest is the sha256 of the canonical rows (object keys sorted). A
 repeat publish of the same rows finds the existing object with `HeadObject` and
 skips the write.
 
+### Catalog (`catalog.ts`)
+
+Every published asset is registered in the Glue Data Catalog, so the dataset is
+queryable through Athena without a separate DDL step. `runTransformation`
+ensures the table after a successful publish.
+
+- `ensureTable(asset, deps?)` — creates the table when absent; when it exists
+  and the schema grew, adds the new columns (additive-only); returns
+  `{ database, table, created, altered, columnsAdded, skipped }`.
+- `toGlueTableInput(asset)` — the Glue `TableInput` (columns, partition keys,
+  SerDe, location).
+- `NoopCatalogPort` — does nothing (tests, local runs).
+- Skips non-lake assets (`location !== 'lake'`), `iceberg` (engine-created)
+  and schema-less assets.
+
+The Glue calls go through an injectable port, so tests stay hermetic:
+
+```ts
+import { runTransformation, NoopCatalogPort } from 'slimlake';
+
+await runTransformation(t, input, ctx, {
+  catalog: { glue: new NoopCatalogPort() },   // or a fake
+});
+```
+
+The default port talks to `@aws-sdk/client-glue` (`GetTable`/`CreateTable`/
+`UpdateTable`). Grant the job's role those actions on the database, or set
+`SLIMLAKE_CATALOG=off` to skip registration. A registration failure fails the
+run — a dataset that is published but not queryable is a defect.
+
+The table's database is `asset.database` when set, otherwise derived from the
+URI (the last-but-one prefix segment). The table name is always the last
+prefix segment.
+
 ### Lineage (`lineage.ts`)
 
 - `buildRunEvent(input)` — a spec `2-0-2` `RunEvent` object:
@@ -192,8 +229,8 @@ metadata and `sk MAT#<assetId>#<partition>` for materializations, with
 ### Runtime (`runtime.ts`)
 
 - `runTransformation(t, input, ctx, deps?)` — validate input → execute with
-  retry → validate output → publish → record materialization → emit
-  `COMPLETE`/`FAIL`.
+  retry → validate output → publish → record materialization → ensure the Glue
+  table → emit `COMPLETE`/`FAIL`.
 - `runDag(dag, input, ctx, deps?)` — topological order over `dag.steps`,
   feeding outputs to downstream inputs.
 - `createRunContext(...)` — build a `RunContext`.

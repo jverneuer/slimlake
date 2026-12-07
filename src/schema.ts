@@ -4,7 +4,7 @@
  */
 
 import type { Asset, Column, Schema } from './core.js';
-import { glueTable, parseS3Uri } from './uri.js';
+import { parseS3Uri, resolveGlueTable } from './uri.js';
 
 export interface ColumnDefinition {
   name: string;
@@ -176,7 +176,11 @@ export function checkCompatibility(prev: Schema, next: Schema): CompatibilityRes
   return { ok: errors.length === 0, errors };
 }
 
-function glueType(type: string): string {
+/**
+ * Map a slimlake schema type onto a Glue/Hive column type. Exported because the
+ * catalog uses the same mapping to build a `StorageDescriptor`.
+ */
+export function glueColumnType(type: string): string {
   const base = stripPrecision(type);
   if (isStringType(base)) return 'string';
   if (isIntegerType(base)) {
@@ -202,7 +206,7 @@ function escapeSingleQuotes(value: string): string {
  */
 export function toGlueDdl(asset: Asset): string {
   const { bucket, prefix } = parseS3Uri(asset.uri);
-  const { database, table } = glueTable(asset);
+  const { database, table } = resolveGlueTable(asset);
   const columns = asset.schema?.columns ?? [];
   const columnLines =
     columns.length === 0
@@ -212,7 +216,7 @@ export function toGlueDdl(asset: Asset): string {
             column.description === undefined
               ? ''
               : ` COMMENT '${escapeSingleQuotes(column.description)}'`;
-          return `  \`${column.name}\` ${glueType(column.type)}${comment}`;
+          return `  \`${column.name}\` ${glueColumnType(column.type)}${comment}`;
         });
   const partitionColumns = asset.partition ?? [];
   const partitionLines =

@@ -40,6 +40,19 @@ export interface GlueTable {
 }
 
 /**
+ * The Glue database/table a published asset is registered under. The table is
+ * always the last URI prefix segment; the database is `asset.database` when it
+ * is set, otherwise the URI-derived convention ({@link glueTable}).
+ */
+export function resolveGlueTable(asset: Asset): GlueTable {
+  const derived = glueTable(asset);
+  return {
+    database: asset.database ?? derived.database,
+    table: derived.table,
+  };
+}
+
+/**
  * Derive a Glue database/table pair from the asset URI. The last two prefix
  * segments win (`s3://b/lake/raw` -> `lake.raw`); a shorter prefix falls back
  * to the `slimlake` database and the asset id.

@@ -12,6 +12,8 @@ import type {
   RunEventInput,
   Transformation,
 } from './core.js';
+import { ensureTable } from './catalog.js';
+import type { CatalogDependencies } from './catalog.js';
 import { AssertionError, SchemaError } from './errors.js';
 import { buildRunEvent } from './lineage.js';
 import type { LineageTransport } from './lineage.js';
@@ -31,6 +33,13 @@ export interface RunContextInit {
 
 export interface RuntimeDependencies {
   publish?: PublishDependencies;
+  /**
+   * Glue catalog registration. Defaults to the real `@aws-sdk/client-glue`
+   * port (a published dataset always gets a table); inject a fake in tests, or
+   * set `SLIMLAKE_CATALOG=off` to skip. Failures are loud — a dataset that is
+   * published but not queryable is a defect, not a warning.
+   */
+  catalog?: CatalogDependencies;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -160,6 +169,10 @@ export async function runTransformation<I, O>(
 
     const materialization = await publishRows(transformation.output, rows, ctx, deps?.publish);
     await ctx.recordMaterialization(materialization);
+    // A published dataset must also be queryable: register/refresh its Glue
+    // table. Runs after the publish so a catalog failure cannot lose data, and
+    // before COMPLETE so the run does not claim success without a table.
+    await ensureTable(transformation.output, deps?.catalog);
 
     await emitBestEffort(ctx, {
       eventType: 'COMPLETE',

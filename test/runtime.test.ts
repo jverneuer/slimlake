@@ -12,12 +12,33 @@ import {
 import type {
   Asset,
   Dag,
+  GlueCatalogPort,
   Materialization,
   RunContext,
   RetryPolicy,
   Transformation,
 } from '../src/index.js';
-import type { LineageTransport, OpenLineageRunEvent, S3ObjectPort } from '../src/index.js';
+import type { LineageTransport, OpenLineageRunEvent, S3ObjectPort, TableInput } from '../src/index.js';
+
+class RecordingGlue implements GlueCatalogPort {
+  created: string[] = [];
+  updated: string[] = [];
+  fail = false;
+
+  async getTable(): Promise<{ found: boolean; columns: string[] }> {
+    return { found: false, columns: [] };
+  }
+
+  async createTable(params: { database: string; input: TableInput }): Promise<void> {
+    if (this.fail) throw new Error('AccessDenied: glue:CreateTable');
+    this.created.push(`${params.database}.${params.input.Name ?? ''}`);
+  }
+
+  async updateTable(params: { database: string; input: TableInput }): Promise<void> {
+    if (this.fail) throw new Error('AccessDenied: glue:UpdateTable');
+    this.updated.push(`${params.database}.${params.input.Name ?? ''}`);
+  }
+}
 
 class FakeS3 implements S3ObjectPort {
   readonly objects = new Map<string, string>();
@@ -113,6 +134,50 @@ describe('runTransformation', () => {
     expect(transport.events[0]?.outputs.map((d) => d.name)).toEqual(['curated']);
     expect(transport.events[1]?.inputs.map((d) => d.name)).toEqual(['raw']);
     expect(transport.events[1]?.outputs.map((d) => d.name)).toEqual(['curated']);
+  });
+
+  it('registers a Glue table for the published dataset', async () => {
+    const s3 = new FakeS3();
+    const glue = new RecordingGlue();
+    const { ctx, transport } = makeCtx();
+    const output = { ...asset('curated', 's3://bucket/lake/curated'), schema: outputSchema };
+    const t = makeTransformation('enrich', [asset('raw', 's3://bucket/raw')], output, async () => [
+      { id: 1 },
+    ]);
+
+    await runTransformation(t, null, ctx, { publish: { s3 }, catalog: { glue } });
+
+    expect(glue.created).toEqual(['lake.curated']);
+    expect(transport.events.map((event) => event.eventType)).toEqual(['START', 'COMPLETE']);
+  });
+
+  it('fails the run when the Glue registration fails', async () => {
+    const s3 = new FakeS3();
+    const glue = new RecordingGlue();
+    glue.fail = true;
+    const { ctx, transport } = makeCtx();
+    const output = { ...asset('curated', 's3://bucket/lake/curated'), schema: outputSchema };
+    const t = makeTransformation('enrich', [], output, async () => [{ id: 1 }]);
+
+    await expect(runTransformation(t, null, ctx, { publish: { s3 }, catalog: { glue } })).rejects.toThrow(
+      'AccessDenied',
+    );
+    expect(transport.events.map((event) => event.eventType)).toEqual(['START', 'FAIL']);
+  });
+
+  it('does not register a table when the catalog dependency is absent and SLIMLAKE_CATALOG=off', async () => {
+    const previous = process.env['SLIMLAKE_CATALOG'];
+    process.env['SLIMLAKE_CATALOG'] = 'off';
+    try {
+      const s3 = new FakeS3();
+      const { ctx } = makeCtx();
+      const output = { ...asset('curated', 's3://bucket/lake/curated'), schema: outputSchema };
+      const t = makeTransformation('enrich', [], output, async () => [{ id: 1 }]);
+      await expect(runTransformation(t, null, ctx, { publish: { s3 } })).resolves.toEqual([{ id: 1 }]);
+    } finally {
+      if (previous === undefined) delete process.env['SLIMLAKE_CATALOG'];
+      else process.env['SLIMLAKE_CATALOG'] = previous;
+    }
   });
 
   it('throws a failing assertion and never publishes', async () => {
