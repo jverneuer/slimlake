@@ -9,6 +9,7 @@ class FakeS3 implements S3ObjectPort {
   readonly objects = new Map<string, string>();
   heads = 0;
   puts = 0;
+  deletes = 0;
 
   async headObject(params: { bucket: string; key: string }): Promise<{ found: boolean }> {
     this.heads += 1;
@@ -23,6 +24,18 @@ class FakeS3 implements S3ObjectPort {
   }): Promise<void> {
     this.puts += 1;
     this.objects.set(`${params.bucket}/${params.key}`, params.body);
+  }
+
+  async listObjects(params: { bucket: string; prefix: string }): Promise<string[]> {
+    const root = `${params.bucket}/`;
+    return [...this.objects.keys()]
+      .filter((key) => key.startsWith(root + params.prefix))
+      .map((key) => key.slice(root.length));
+  }
+
+  async deleteObject(params: { bucket: string; key: string }): Promise<void> {
+    this.deletes += 1;
+    this.objects.delete(`${params.bucket}/${params.key}`);
   }
 }
 
@@ -43,6 +56,7 @@ function asset(overrides: {
   format?: Asset['format'];
   partition?: string[];
   schema?: Asset['schema'];
+  mode?: Asset['mode'];
 } = {}): Asset {
   return {
     id: overrides.id ?? 'events',
@@ -51,6 +65,7 @@ function asset(overrides: {
     location: 'lake',
     ...(overrides.partition === undefined ? {} : { partition: overrides.partition }),
     ...(overrides.schema === undefined ? {} : { schema: overrides.schema }),
+    ...(overrides.mode === undefined ? {} : { mode: overrides.mode }),
   };
 }
 
@@ -66,6 +81,30 @@ describe('publishRows', () => {
     expect(s3.puts).toBe(1);
     expect(s3.heads).toBe(2);
     expect([...s3.objects.keys()]).toEqual([`bucket/raw/part-${first.digest}.jsonl`]);
+  });
+
+  it("mode 'latest' keeps ONE object per partition across re-publishes", async () => {
+    const s3 = new FakeS3();
+    const silver = asset({ partition: ['data_date'], mode: 'latest' });
+    const key = 'bucket/raw/data_date=2026-12-05/part-latest.jsonl';
+
+    await publishRows(silver, [{ id: 1, data_date: '2026-12-05' }], ctx(), { s3 });
+    expect([...s3.objects.keys()]).toEqual([key]);
+
+    // a re-computed date REPLACES the previous object instead of adding one
+    await publishRows(silver, [{ id: 2, data_date: '2026-12-05' }], ctx(), { s3 });
+    expect([...s3.objects.keys()]).toEqual([key]);
+    expect(s3.objects.get(key)).toContain('"id":2');
+    expect(s3.deletes).toBe(1);
+  });
+
+  it("mode 'append' (default) keeps every object", async () => {
+    const s3 = new FakeS3();
+    const bronze = asset({ partition: ['data_date'] });
+    await publishRows(bronze, [{ id: 1, data_date: '2026-12-05' }], ctx(), { s3 });
+    await publishRows(bronze, [{ id: 2, data_date: '2026-12-05' }], ctx(), { s3 });
+    expect(s3.objects.size).toBe(2);
+    expect(s3.deletes).toBe(0);
   });
 
   it('keys on content: different rows produce a different digest and write', async () => {

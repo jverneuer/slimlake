@@ -5,7 +5,13 @@
  */
 
 import { createHash } from 'node:crypto';
-import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 
 import type { Asset, Materialization, RunContext } from './core.js';
 import { parseS3Uri } from './uri.js';
@@ -19,6 +25,9 @@ export interface S3ObjectPort {
     body: string;
     contentType: string;
   }): Promise<void>;
+  /** Needed by `mode: 'latest'` to clear a partition before rewriting it. */
+  listObjects?(params: { bucket: string; prefix: string }): Promise<string[]>;
+  deleteObject?(params: { bucket: string; key: string }): Promise<void>;
 }
 
 export interface PublishDependencies {
@@ -48,6 +57,17 @@ function createDefaultS3Port(): S3ObjectPort {
       await client.send(
         new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType }),
       );
+    },
+    async listObjects({ bucket, prefix }) {
+      const output = await client.send(
+        new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix }),
+      );
+      return (output.Contents ?? [])
+        .map((object) => object.Key)
+        .filter((key): key is string => typeof key === 'string');
+    },
+    async deleteObject({ bucket, key }) {
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
     },
   };
 }
@@ -162,6 +182,13 @@ export function groupByPartition(
  * grouped by partition (see {@link groupByPartition}) so a multi-partition
  * output lands as one object per partition.
  *
+ * `mode: 'append'` (default) keys each object by its content digest, so a
+ * re-publish of unchanged rows is a no-op and every pull stays in the
+ * partition — right for raw/bronze history. `mode: 'latest'` keeps ONE object
+ * per partition (`part-latest.jsonl`), clearing the siblings first — right for
+ * a latest-observation-wins silver, where a re-computed date replaces the
+ * previous one.
+ *
  * W1 limitation: every format is written as JSONL. `parquet` assets use the
  * `.parquet` extension so downstream readers can route on it, but the bytes
  * are still JSONL until a real Parquet writer lands. Iceberg assets are
@@ -179,9 +206,32 @@ export async function publishRows(
   const canonical = canonicalRows(rows);
   const digest = createHash('sha256').update(canonical, 'utf8').digest('hex');
 
+  const latest = asset.mode === 'latest';
   let bytes = 0;
   for (const [partition, group] of groups) {
     const groupCanonical = canonicalRows(group);
+    const partitionPrefix = [prefix, partition].filter((part) => part.length > 0).join('/');
+
+    if (latest) {
+      // One object per partition: clear whatever earlier publishes left, then
+      // write a stable key. Without this a re-computed date accumulates one
+      // object per publish and a query reads them all side by side.
+      if (port.listObjects === undefined || port.deleteObject === undefined) {
+        throw new Error(
+          `asset "${asset.id}" is mode:'latest' but the S3 port cannot list/delete objects`,
+        );
+      }
+      const listPrefix = partitionPrefix.length === 0 ? '' : `${partitionPrefix}/`;
+      const siblings = await port.listObjects({ bucket, prefix: listPrefix });
+      for (const key of siblings) await port.deleteObject({ bucket, key });
+      const key = [partitionPrefix, 'part-latest.jsonl']
+        .filter((part) => part.length > 0)
+        .join('/');
+      await port.putObject({ bucket, key, body: groupCanonical, contentType: 'application/x-ndjson' });
+      bytes += Buffer.byteLength(groupCanonical, 'utf8');
+      continue;
+    }
+
     const groupDigest = createHash('sha256').update(groupCanonical, 'utf8').digest('hex');
     const key = buildObjectKey(prefix, partition === '' ? undefined : partition, groupDigest, asset.format);
     const existing = await port.headObject({ bucket, key });
