@@ -11,12 +11,18 @@
  */
 
 import {
+  CreatePartitionCommand,
   CreateTableCommand,
   GetTableCommand,
   GlueClient,
   UpdateTableCommand,
 } from '@aws-sdk/client-glue';
-import type { Column as GlueColumn, StorageDescriptor, TableInput } from '@aws-sdk/client-glue';
+import type {
+  Column as GlueColumn,
+  PartitionInput,
+  StorageDescriptor,
+  TableInput,
+} from '@aws-sdk/client-glue';
 
 import type { Asset } from './core.js';
 import { glueColumnType } from './schema.js';
@@ -41,6 +47,11 @@ export interface GlueCatalogPort {
   getTable(params: { database: string; table: string }): Promise<{ found: boolean; columns: string[] }>;
   createTable(params: { database: string; input: TableInput }): Promise<void>;
   updateTable(params: { database: string; input: TableInput }): Promise<void>;
+  createPartition(params: {
+    database: string;
+    table: string;
+    input: PartitionInput;
+  }): Promise<{ created: boolean }>;
 }
 
 export interface CatalogDependencies {
@@ -56,6 +67,10 @@ export class NoopCatalogPort implements GlueCatalogPort {
   async createTable(): Promise<void> {}
 
   async updateTable(): Promise<void> {}
+
+  async createPartition(): Promise<{ created: boolean }> {
+    return { created: false };
+  }
 }
 
 /**
@@ -97,7 +112,30 @@ function createDefaultGluePort(): GlueCatalogPort {
     async updateTable({ database, input }) {
       await client.send(new UpdateTableCommand({ DatabaseName: database, TableInput: input }));
     },
+    async createPartition({ database, table, input }) {
+      try {
+        await client.send(
+          new CreatePartitionCommand({
+            DatabaseName: database,
+            TableName: table,
+            PartitionInput: input,
+          }),
+        );
+        return { created: true };
+      } catch (error) {
+        // Idempotent: a re-run re-publishes the same partitions.
+        if (isPartitionExists(error)) return { created: false };
+        throw error;
+      }
+    },
   };
+}
+
+/** Glue reports an existing partition as `AlreadyExistsException`. */
+function isPartitionExists(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as { name?: unknown };
+  return record.name === 'AlreadyExistsException';
 }
 
 let defaultPort: GlueCatalogPort | undefined;
@@ -208,4 +246,70 @@ export async function ensureTable(
     columnsAdded: missing.map((column) => column.name),
     skipped: null,
   };
+}
+
+/** The distinct partition value tuples present in `rows`, in partition order. */
+export function partitionTuples(asset: Asset, rows: readonly unknown[]): string[][] {
+  const columns = asset.partition ?? [];
+  if (columns.length === 0) return [];
+  const seen = new Set<string>();
+  const tuples: string[][] = [];
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null || Array.isArray(row)) continue;
+    const record = row as Record<string, unknown>;
+    const values: string[] = [];
+    let complete = true;
+    for (const column of columns) {
+      const value = record[column];
+      if (value === undefined) {
+        complete = false;
+        break;
+      }
+      values.push(String(value));
+    }
+    if (!complete) continue;
+    const key = values.join('\u0000');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tuples.push(values);
+  }
+  return tuples;
+}
+
+/** The Glue `PartitionInput` for one partition tuple (its own S3 location). */
+export function toGluePartitionInput(asset: Asset, values: readonly string[]): PartitionInput {
+  const { bucket, prefix } = parseS3Uri(asset.uri);
+  const columns = asset.partition ?? [];
+  const segment = columns.map((column, index) => `${column}=${values[index] ?? ''}`).join('/');
+  const descriptor = storageDescriptor(asset);
+  descriptor.Location = `s3://${bucket}/${prefix}/${segment}`;
+  return { Values: [...values], StorageDescriptor: descriptor };
+}
+
+/**
+ * Register the partitions a publish wrote. A Hive-partitioned table whose
+ * catalog entry has no partitions returns NOTHING in Athena, so the partitions
+ * are as much a part of "queryable" as the table itself. Idempotent: an
+ * existing partition is ignored.
+ */
+export async function ensurePartitions(
+  asset: Asset,
+  rows: readonly unknown[],
+  deps: CatalogDependencies | undefined = undefined,
+): Promise<{ registered: number }> {
+  const columns = asset.partition ?? [];
+  if (columns.length === 0 || rows.length === 0) return { registered: 0 };
+  if (asset.location !== 'lake' || asset.format === 'iceberg') return { registered: 0 };
+  const { database, table } = resolveGlueTable(asset);
+  const port = deps?.glue ?? (catalogDisabled() ? new NoopCatalogPort() : getDefaultPort());
+  let registered = 0;
+  for (const values of partitionTuples(asset, rows)) {
+    const result = await port.createPartition({
+      database,
+      table,
+      input: toGluePartitionInput(asset, values),
+    });
+    if (result.created) registered += 1;
+  }
+  return { registered };
 }

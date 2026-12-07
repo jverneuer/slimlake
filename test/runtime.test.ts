@@ -18,11 +18,18 @@ import type {
   RetryPolicy,
   Transformation,
 } from '../src/index.js';
-import type { LineageTransport, OpenLineageRunEvent, S3ObjectPort, TableInput } from '../src/index.js';
+import type {
+  LineageTransport,
+  OpenLineageRunEvent,
+  PartitionInput,
+  S3ObjectPort,
+  TableInput,
+} from '../src/index.js';
 
 class RecordingGlue implements GlueCatalogPort {
   created: string[] = [];
   updated: string[] = [];
+  partitions: string[] = [];
   fail = false;
 
   async getTable(): Promise<{ found: boolean; columns: string[] }> {
@@ -37,6 +44,16 @@ class RecordingGlue implements GlueCatalogPort {
   async updateTable(params: { database: string; input: TableInput }): Promise<void> {
     if (this.fail) throw new Error('AccessDenied: glue:UpdateTable');
     this.updated.push(`${params.database}.${params.input.Name ?? ''}`);
+  }
+
+  async createPartition(params: {
+    database: string;
+    table: string;
+    input: PartitionInput;
+  }): Promise<{ created: boolean }> {
+    if (this.fail) throw new Error('AccessDenied: glue:CreatePartition');
+    this.partitions.push(`${params.database}.${params.table}:${(params.input.Values ?? []).join('/')}`);
+    return { created: true };
   }
 }
 
@@ -136,18 +153,32 @@ describe('runTransformation', () => {
     expect(transport.events[1]?.outputs.map((d) => d.name)).toEqual(['curated']);
   });
 
-  it('registers a Glue table for the published dataset', async () => {
+  it('registers a Glue table AND its partitions for the published dataset', async () => {
     const s3 = new FakeS3();
     const glue = new RecordingGlue();
     const { ctx, transport } = makeCtx();
-    const output = { ...asset('curated', 's3://bucket/lake/curated'), schema: outputSchema };
+    // the partition column is declared in the schema too (as the lake assets do)
+    const partitionedSchema = schema({
+      version: '1',
+      columns: [
+        { name: 'id', type: 'number' },
+        { name: 'dt', type: 'string' },
+      ],
+    });
+    const output = {
+      ...asset('curated', 's3://bucket/lake/curated'),
+      schema: partitionedSchema,
+      partition: ['dt'],
+    };
     const t = makeTransformation('enrich', [asset('raw', 's3://bucket/raw')], output, async () => [
-      { id: 1 },
+      { id: 1, dt: '2026-12-06' },
     ]);
 
     await runTransformation(t, null, ctx, { publish: { s3 }, catalog: { glue } });
 
     expect(glue.created).toEqual(['lake.curated']);
+    // a partitioned table with no catalog partitions returns nothing
+    expect(glue.partitions).toEqual(['lake.curated:2026-12-06']);
     expect(transport.events.map((event) => event.eventType)).toEqual(['START', 'COMPLETE']);
   });
 

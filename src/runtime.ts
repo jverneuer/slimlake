@@ -12,7 +12,7 @@ import type {
   RunEventInput,
   Transformation,
 } from './core.js';
-import { ensureTable } from './catalog.js';
+import { ensurePartitions, ensureTable } from './catalog.js';
 import type { CatalogDependencies } from './catalog.js';
 import { AssertionError, SchemaError } from './errors.js';
 import { buildRunEvent } from './lineage.js';
@@ -173,6 +173,9 @@ export async function runTransformation<I, O>(
     // table. Runs after the publish so a catalog failure cannot lose data, and
     // before COMPLETE so the run does not claim success without a table.
     await ensureTable(transformation.output, deps?.catalog);
+    // A partitioned table with no catalog partitions returns nothing, so the
+    // partitions are registered too (idempotent).
+    await ensurePartitions(transformation.output, rows, deps?.catalog);
 
     await emitBestEffort(ctx, {
       eventType: 'COMPLETE',
