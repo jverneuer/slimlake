@@ -128,13 +128,24 @@ describe('ensureTable', () => {
     expect(glue.created).toEqual(['str_analytics_production.events']);
   });
 
-  it('registers partition columns as string columns', async () => {
+  it('registers partition columns as string columns, not as duplicate columns', async () => {
     const glue = new FakeGlue();
-    const partitioned = asset({ partition: ['data_date'], schema: base });
+    // a schema that declares the partition column (as the lake assets do)
+    const withPartitionColumn = schema({
+      version: '1',
+      columns: [
+        { name: 'id', type: 'number' },
+        { name: 'data_date', type: 'date', description: 'partition key' },
+      ],
+    });
+    const partitioned = asset({ partition: ['data_date'], schema: withPartitionColumn });
     await ensureTable(partitioned, { glue });
     const input = toGlueTableInput(partitioned);
     expect(input.PartitionKeys).toEqual([{ Name: 'data_date', Type: 'string' }]);
-    expect(glue.tables.get('lake.events')).toEqual(['id', 'name']);
+    // Hive partition columns live ONLY in PartitionKeys — repeating them in
+    // Columns makes the descriptor invalid ("duplicate columns").
+    expect(input.StorageDescriptor?.Columns).toEqual([{ Name: 'id', Type: 'double' }]);
+    expect(glue.tables.get('lake.events')).toEqual(['id']);
   });
 });
 

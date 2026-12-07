@@ -114,11 +114,18 @@ export function catalogDisabled(): boolean {
 
 function storageDescriptor(asset: Asset): StorageDescriptor {
   const { bucket, prefix } = parseS3Uri(asset.uri);
-  const columns: GlueColumn[] = (asset.schema?.columns ?? []).map((column) => ({
-    Name: column.name,
-    Type: glueColumnType(column.type),
-    ...(column.description === undefined ? {} : { Comment: column.description }),
-  }));
+  // Hive partition columns live ONLY in PartitionKeys — declaring them as
+  // regular columns too makes the table descriptor invalid ("duplicate
+  // columns"). The partition value comes from the path segment, so the JSONL
+  // row's own copy of the field is simply not mapped.
+  const partitionColumns = new Set(asset.partition ?? []);
+  const columns: GlueColumn[] = (asset.schema?.columns ?? [])
+    .filter((column) => !partitionColumns.has(column.name))
+    .map((column) => ({
+      Name: column.name,
+      Type: glueColumnType(column.type),
+      ...(column.description === undefined ? {} : { Comment: column.description }),
+    }));
   const isParquet = asset.format === 'parquet';
   return {
     Columns: columns,

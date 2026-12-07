@@ -207,7 +207,13 @@ function escapeSingleQuotes(value: string): string {
 export function toGlueDdl(asset: Asset): string {
   const { bucket, prefix } = parseS3Uri(asset.uri);
   const { database, table } = resolveGlueTable(asset);
-  const columns = asset.schema?.columns ?? [];
+  // Partition columns are declared once, in PARTITIONED BY — repeating them in
+  // the column list makes the descriptor invalid ("duplicate columns").
+  const partitionColumns = asset.partition ?? [];
+  const partitionSet = new Set(partitionColumns);
+  const columns = (asset.schema?.columns ?? []).filter(
+    (column) => !partitionSet.has(column.name),
+  );
   const columnLines =
     columns.length === 0
       ? []
@@ -218,7 +224,6 @@ export function toGlueDdl(asset: Asset): string {
               : ` COMMENT '${escapeSingleQuotes(column.description)}'`;
           return `  \`${column.name}\` ${glueColumnType(column.type)}${comment}`;
         });
-  const partitionColumns = asset.partition ?? [];
   const partitionLines =
     partitionColumns.length === 0
       ? []
