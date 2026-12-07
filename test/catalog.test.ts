@@ -1,12 +1,23 @@
 import { describe, expect, it } from 'vitest';
 
-import { ensureTable, isTableNotFound, NoopCatalogPort, schema, toGlueTableInput } from '../src/index.js';
-import type { Asset, GlueCatalogPort, TableInput } from '../src/index.js';
+import {
+  ensurePartitions,
+  ensureTable,
+  isTableNotFound,
+  NoopCatalogPort,
+  partitionTuples,
+  schema,
+  toGluePartitionInput,
+  toGlueTableInput,
+} from '../src/index.js';
+import type { Asset, GlueCatalogPort, PartitionInput, TableInput } from '../src/index.js';
 
 class FakeGlue implements GlueCatalogPort {
   tables = new Map<string, string[]>();
+  partitions = new Map<string, string[]>();
   created: string[] = [];
   updated: string[] = [];
+  partitionCalls: string[] = [];
   gets = 0;
 
   seed(database: string, table: string, columns: string[]): void {
@@ -35,6 +46,20 @@ class FakeGlue implements GlueCatalogPort {
       `${params.database}.${name}`,
       (params.input.StorageDescriptor?.Columns ?? []).map((column) => column.Name ?? ''),
     );
+  }
+
+  async createPartition(params: {
+    database: string;
+    table: string;
+    input: PartitionInput;
+  }): Promise<{ created: boolean }> {
+    const key = `${params.database}.${params.table}`;
+    const values = (params.input.Values ?? []).join('/');
+    this.partitionCalls.push(`${key}:${values}`);
+    const existing = this.partitions.get(key) ?? [];
+    if (existing.includes(values)) return { created: false };
+    this.partitions.set(key, [...existing, values]);
+    return { created: true };
   }
 }
 
@@ -172,6 +197,46 @@ describe('toGlueTableInput', () => {
     expect(input.StorageDescriptor?.SerdeInfo?.SerializationLibrary).toBe(
       'org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe',
     );
+  });
+});
+
+describe('ensurePartitions', () => {
+  const rows = [
+    { id: 1, data_date: '2026-12-05' },
+    { id: 2, data_date: '2026-12-05' },
+    { id: 3, data_date: '2026-12-06' },
+  ];
+
+  it('registers one partition per distinct value tuple, idempotently', async () => {
+    const glue = new FakeGlue();
+    const partitioned = asset({ partition: ['data_date'], schema: base });
+    expect(partitionTuples(partitioned, rows)).toEqual([['2026-12-05'], ['2026-12-06']]);
+
+    expect((await ensurePartitions(partitioned, rows, { glue })).registered).toBe(2);
+    // a re-run of the same window is a no-op
+    expect((await ensurePartitions(partitioned, rows, { glue })).registered).toBe(0);
+    expect(glue.partitions.get('lake.events')).toEqual(['2026-12-05', '2026-12-06']);
+  });
+
+  it('points each partition at its own S3 prefix', () => {
+    const input = toGluePartitionInput(asset({ partition: ['data_date'], schema: base }), [
+      '2026-12-06',
+    ]);
+    expect(input.Values).toEqual(['2026-12-06']);
+    expect(input.StorageDescriptor?.Location).toBe('s3://bucket/lake/events/data_date=2026-12-06');
+  });
+
+  it('does nothing for unpartitioned or non-lake assets', async () => {
+    const glue = new FakeGlue();
+    expect(await ensurePartitions(asset({ schema: base }), rows, { glue })).toEqual({ registered: 0 });
+    expect(
+      await ensurePartitions(
+        asset({ location: 'external', partition: ['data_date'], schema: base }),
+        rows,
+        { glue },
+      ),
+    ).toEqual({ registered: 0 });
+    expect(glue.partitionCalls).toEqual([]);
   });
 });
 
