@@ -17,9 +17,11 @@ jobs:
     runs-on: ubuntu-latest
     environment: publish
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v5+ and setup-node v5+ run on node24 (v4 = node20,
+      # deprecated). The steps themselves run on node 26.
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
           registry-url: https://registry.npmjs.org

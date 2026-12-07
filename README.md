@@ -288,7 +288,20 @@ await runTransformation(t, input, ctx, { publish: { s3 }, sleep: async () => {} 
   extension so readers can route on it, but the bytes are JSONL until a real
   Parquet writer lands; `iceberg` assets are written as JSONL staging files.
 - `toParquetSchema` is a schema description, not a writer.
-- No CDK/infra and no npm publish yet; this is the library surface only.
+- No CDK/infra; this is the library surface only.
+
+## Releasing
+
+⚑ **Work on a branch and open a PR — never push straight to `main`.** Merging
+the PR is what publishes: `.github/workflows/publish.yml` runs the gates on the
+merge (`typecheck`, `lint`, `test`, `build`) and then `npm publish`es the
+version found in `package.json` (it skips when that version is already on npm).
+Bump the version in the PR. The publish uses npm trusted publishing (OIDC), so
+it only runs from the merge — a local `npm publish` is not the release path.
+
+The workflow actions are pinned to majors that do not run on the deprecated
+Node 20 runtime (`actions/checkout@v7`, `actions/setup-node@v7`); the steps
+themselves run on Node 26.
 
 ## License
 
