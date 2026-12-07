@@ -34,6 +34,15 @@ export interface Asset<T = unknown> {
    * database that the URI does not carry (e.g. `str_analytics_production`).
    */
   database?: string;
+  /**
+   * How a re-publish of the same partition behaves. `append` (default) keeps
+   * every object — right for raw/bronze observations, where each pull is
+   * history. `latest` keeps ONE object per partition (the newest publish) —
+   * right for a latest-observation-wins silver, where a re-computed date must
+   * replace the previous one instead of accumulating duplicates that a query
+   * would read side by side.
+   */
+  mode?: 'append' | 'latest';
 }
 
 export interface Materialization {
