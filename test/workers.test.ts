@@ -41,6 +41,7 @@ const double: Transformation<{ value: number }, { value: number }[]> = {
   id: 'double',
   inputs: [],
   output,
+  kind: 'rows',
   execute: async (input: { value: number }) => [{ value: input.value * 2 }],
 };
 
@@ -48,6 +49,7 @@ const boom: Transformation<unknown, never[]> = {
   id: 'boom',
   inputs: [],
   output,
+  kind: 'rows',
   execute: async () => {
     throw new Error('kaput');
   },

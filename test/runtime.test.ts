@@ -118,6 +118,7 @@ function makeTransformation<I, O>(
     id,
     inputs,
     output,
+    kind: 'rows',
     execute,
     ...(retry === undefined ? {} : { retry }),
   };

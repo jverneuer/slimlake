@@ -4,12 +4,18 @@
  * in topological order and feeds each step's output to its consumers.
  */
 
+import { createHash } from 'node:crypto';
+
 import type {
+  Asset,
   Dag,
   DatasetSpec,
   Materialization,
   RunContext,
   RunEventInput,
+  SqlPort,
+  SqlTransformation,
+  Step,
   Transformation,
 } from './core.js';
 import { ensurePartitions, ensureTable } from './catalog.js';
@@ -40,6 +46,12 @@ export interface RuntimeDependencies {
    * published but not queryable is a defect, not a warning.
    */
   catalog?: CatalogDependencies;
+  /**
+   * SQL stage execution. Required whenever a DAG contains a `sql` step;
+   * inject `@aws-sdk/client-athena`-backed `AthenaSqlPort` in production or a
+   * fake in tests. The core never imports Athena itself.
+   */
+  sql?: SqlPort;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -98,19 +110,16 @@ async function emitBestEffort(
   }
 }
 
-function jobOf(transformation: Transformation<unknown, unknown>): {
-  namespace: string;
-  name: string;
-} {
-  return { namespace: 'slimlake', name: transformation.id };
+function jobOf(step: { id: string }): { namespace: string; name: string } {
+  return { namespace: 'slimlake', name: step.id };
 }
 
-function inputDatasets(transformation: Transformation<unknown, unknown>): DatasetSpec[] {
-  return transformation.inputs.map((asset) => assetToDataset(asset));
+function inputDatasets(step: { inputs: Asset[] }): DatasetSpec[] {
+  return step.inputs.map((asset) => assetToDataset(asset));
 }
 
-function outputDatasets(transformation: Transformation<unknown, unknown>): DatasetSpec[] {
-  return [assetToDataset(transformation.output)];
+function outputDatasets(step: { output: Asset }): DatasetSpec[] {
+  return [assetToDataset(step.output)];
 }
 
 /**
@@ -123,8 +132,12 @@ export async function runTransformation<I, O>(
   input: I,
   ctx: RunContext,
   deps: RuntimeDependencies | undefined = undefined,
+  // A SQL stage's output is a `{ rowsAffected }` marker, not rows; a downstream
+  // row step that lists it as an input receives the marker as-is and is not
+  // validated against the output's schema.
+  skipInputValidation = false,
 ): Promise<O> {
-  const job = jobOf(transformation);
+  const job = jobOf(transformation as Transformation<unknown, unknown>);
   try {
     // OpenLineage requires exactly one START per run, best-effort.
     await emitBestEffort(ctx, {
@@ -137,7 +150,7 @@ export async function runTransformation<I, O>(
     });
 
     const inputAsset = transformation.inputs[0];
-    validateInput(inputAsset?.schema, input);
+    if (!skipInputValidation) validateInput(inputAsset?.schema, input);
 
     const policy = transformation.retry;
     const attempts = policy?.attempts ?? 1;
@@ -202,10 +215,117 @@ export async function runTransformation<I, O>(
 }
 
 /**
+ * Run one SQL stage: emit lineage START, run its statements in order under the
+ * step's retry policy (a failure throws and the whole batch is retried from the
+ * first statement), sum `rowsAffected`, record a `Materialization` whose digest
+ * is the sha256 of the joined statements and whose bytes are the statement text
+ * length, then emit COMPLETE (or FAIL). Throws whatever the port threw once
+ * retries are exhausted.
+ *
+ * The SQL owns the output's schema: this does NOT call `publishRows` or
+ * `ensureTable`, and records no rows — a SQL stage's output is a marker, not a
+ * row set.
+ */
+export async function runSqlTransformation(
+  transformation: SqlTransformation,
+  ctx: RunContext,
+  deps: RuntimeDependencies | undefined = undefined,
+): Promise<{ rowsAffected: number }> {
+  const job = jobOf(transformation);
+  try {
+    // The output schema is the stage's contract: a SQL step without one is a
+    // defect, not something slimlake can guess. Column-level lineage is out of
+    // scope — dataset-level lineage (inputs/outputs) is emitted below.
+    if (
+      transformation.output.schema === undefined ||
+      transformation.output.schema.columns.length === 0
+    ) {
+      throw new SchemaError(`sql step "${transformation.id}" declares no output schema`);
+    }
+
+    await emitBestEffort(ctx, {
+      eventType: 'START',
+      runId: ctx.runId,
+      ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
+      job,
+      inputs: inputDatasets(transformation),
+      outputs: outputDatasets(transformation),
+    });
+
+    const port = deps?.sql;
+    if (port === undefined) {
+      throw new Error(`sql step "${transformation.id}" needs a SqlPort (deps.sql)`);
+    }
+
+    const policy = transformation.retry;
+    const attempts = policy?.attempts ?? 1;
+    if (attempts < 1) throw new Error('retry.attempts must be at least 1');
+    const baseDelay = policy?.delayMs ?? 1000;
+    const sleepFn = deps?.sleep ?? defaultSleep;
+
+    let rowsAffected = 0;
+    let succeeded = false;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      let attemptRows = 0;
+      try {
+        for (const statement of transformation.statements) {
+          const result = await port.run(statement);
+          attemptRows += result.rowsAffected;
+        }
+        rowsAffected = attemptRows;
+        succeeded = true;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (attempt >= attempts) break;
+        const delay = policy?.backoff === 'exp' ? baseDelay * 2 ** (attempt - 1) : baseDelay;
+        await sleepFn(delay);
+      }
+    }
+    if (!succeeded) throw lastError;
+
+    const statementsText = transformation.statements.join('\n');
+    const materialization: Materialization = {
+      runId: ctx.runId,
+      assetId: transformation.output.id,
+      schemaVersion: transformation.output.schema?.version ?? '0.0.0',
+      rows: rowsAffected,
+      bytes: Buffer.byteLength(statementsText, 'utf8'),
+      digest: createHash('sha256').update(statementsText, 'utf8').digest('hex'),
+      publishedAt: new Date().toISOString(),
+    };
+    await ctx.recordMaterialization(materialization);
+
+    await emitBestEffort(ctx, {
+      eventType: 'COMPLETE',
+      runId: ctx.runId,
+      ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
+      job,
+      inputs: inputDatasets(transformation),
+      outputs: outputDatasets(transformation),
+    });
+
+    return { rowsAffected };
+  } catch (error) {
+    await emitBestEffort(ctx, {
+      eventType: 'FAIL',
+      runId: ctx.runId,
+      ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
+      job,
+      inputs: inputDatasets(transformation),
+      outputs: outputDatasets(transformation),
+      errorMessage: errorMessage(error),
+    });
+    throw error;
+  }
+}
+
+/**
  * Kahn's algorithm over the asset-id edges between steps. A step depends on
  * another when one of its input asset ids equals the other step's output id.
  */
-export function topologicalOrder(dag: Dag): Transformation[] {
+export function topologicalOrder(dag: Dag): Step[] {
   const steps = dag.steps;
   const indexByOutputId = new Map<string, number>();
   for (let index = 0; index < steps.length; index += 1) {
@@ -232,7 +352,7 @@ export function topologicalOrder(dag: Dag): Transformation[] {
     if ((indegree[index] ?? 0) === 0) queue.push(index);
   }
 
-  const order: Transformation[] = [];
+  const order: Step[] = [];
   while (queue.length > 0) {
     const index = queue.shift();
     if (index === undefined) break;
@@ -288,8 +408,26 @@ export async function runDag(
   let lastOutput: unknown;
   let hasOutput = false;
   for (const step of order) {
+    if (step.kind === 'sql') {
+      // A SQL stage owns its output's schema: slimlake neither publishes rows
+      // nor registers a Glue table for it. Record a marker under its output id
+      // so downstream steps still order after it; the marker is not rows.
+      const { rowsAffected } = await runSqlTransformation(step, ctx, deps);
+      const output = { rowsAffected };
+      produced.set(step.output.id, output);
+      lastOutput = output;
+      hasOutput = true;
+      continue;
+    }
     const stepInput = resolveStepInput(step, produced, input);
-    const output = await runTransformation(step, stepInput, ctx, deps);
+    // A step consuming a SQL stage's output receives the `{ rowsAffected }`
+    // marker, not rows: skip input schema validation for it.
+    const inputIsSqlMarker =
+      typeof stepInput === 'object' &&
+      stepInput !== null &&
+      !Array.isArray(stepInput) &&
+      'rowsAffected' in stepInput;
+    const output = await runTransformation(step, stepInput, ctx, deps, inputIsSqlMarker);
     produced.set(step.output.id, output);
     lastOutput = output;
     hasOutput = true;

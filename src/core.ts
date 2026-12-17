@@ -98,18 +98,45 @@ export interface RetryPolicy {
   delayMs?: number;
 }
 
+/** A SQL stage: its statements run against the data store through an injected `SqlPort`. */
+export interface SqlPort {
+  /** Run one statement, returning the rows it affected (port-dependent; Athena reports 0). */
+  run(statement: string): Promise<{ rowsAffected: number }>;
+}
+
+/** A row-in/row-out transformation (the original slimlake step). */
 export interface Transformation<I = unknown, O = unknown> {
   id: string;
   inputs: Asset[];
   output: Asset<O>;
+  kind: 'rows';
   worker?: 'event' | 'web';
   retry?: RetryPolicy;
   execute(input: I, ctx: RunContext): Promise<O>;
 }
 
+/**
+ * A SQL stage. Its `statements` run in order through the injected `SqlPort`;
+ * the SQL itself owns the schema, so slimlake neither publishes rows nor
+ * registers a Glue table for the output asset. The output is a marker
+ * (`{ rowsAffected }`), not rows.
+ */
+export interface SqlTransformation {
+  id: string;
+  inputs: Asset[];
+  output: Asset;
+  kind: 'sql';
+  statements: string[];
+  worker?: 'event' | 'web';
+  retry?: RetryPolicy;
+}
+
+/** One step of a DAG: either a row transformation or a SQL stage. */
+export type Step = Transformation<unknown, unknown> | SqlTransformation;
+
 export interface Dag {
   id: string;
-  steps: Transformation[];
+  steps: Step[];
 }
 
 export interface DataQualityCheck {
