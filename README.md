@@ -136,12 +136,22 @@ interface RunContext {
   assert(check: DataQualityCheck): void; // throws AssertionError on failure
 }
 interface RetryPolicy { attempts: number; backoff: 'fixed' | 'exp'; delayMs?: number }
+/** A row-in/row-out step. */
 interface Transformation<I = unknown, O = unknown> {
-  id: string; inputs: Asset[]; output: Asset<O>;
+  id: string; inputs: Asset[]; output: Asset<O>; kind: 'rows';
   worker?: 'event' | 'web'; retry?: RetryPolicy;
   execute(input: I, ctx: RunContext): Promise<O>;
 }
-interface Dag { id: string; steps: Transformation[] }
+/** The slice of SQL execution slimlake needs, so any engine can be injected. */
+interface SqlPort { run(statement: string): Promise<{ rowsAffected: number }>; }
+/** A SQL stage: its statements run in order through an injected `SqlPort`. */
+interface SqlTransformation {
+  id: string; inputs: Asset[]; output: Asset; kind: 'sql';
+  statements: string[]; worker?: 'event' | 'web'; retry?: RetryPolicy;
+}
+/** One step of a DAG: either a row transformation or a SQL stage. */
+type Step = Transformation<unknown, unknown> | SqlTransformation;
+interface Dag { id: string; steps: Step[] }
 interface DataQualityCheck { id: string; ok: boolean; detail?: string }
 ```
 
@@ -232,9 +242,38 @@ metadata and `sk MAT#<assetId>#<partition>` for materializations, with
   retry → validate output → publish → record materialization → ensure the Glue
   table → emit `COMPLETE`/`FAIL`.
 - `runDag(dag, input, ctx, deps?)` — topological order over `dag.steps`,
-  feeding outputs to downstream inputs.
+  feeding outputs to downstream inputs. Steps may be row transformations or
+  SQL stages; a SQL stage's output is stored as a `{ rowsAffected }` marker
+  under its output asset id so downstream steps order after it.
 - `createRunContext(...)` — build a `RunContext`.
 - `topologicalOrder(dag)` — exposed for the CLI and tests.
+
+### SQL stages (`sql.ts`)
+
+A DAG step can be a `SqlTransformation` instead of a `Transformation`: its
+`statements` run in order through an injected `SqlPort`, so no table, lake or
+Athena detail is hardcoded in slimlake's core.
+
+- `SqlPort.run(statement): Promise<{ rowsAffected }>` — injectable; production
+  ships `AthenaSqlPort` (`@aws-sdk/client-athena`) with workgroup/database/
+  results-location options.
+- `runSqlTransformation(t, ctx, deps?)` — emits lineage START, runs the
+  statements under the step's retry policy, sums `rowsAffected`, records a
+  `Materialization` (digest = sha256 of the joined statements, bytes = statement
+  text length, rows = the sum), emits COMPLETE/FAIL. **The SQL owns the output's
+  schema**: the output asset must declare a schema (columns), and slimlake
+  neither publishes rows nor registers a Glue table for a SQL stage — the
+  stage's SQL does. The output is stored under its asset id as a marker
+  `{ rowsAffected }`, not as rows, so downstream steps can still order after it.
+- Lineage is dataset-level: the declared `inputs`/`outputs` assets become the
+  OpenLineage datasets, and the asset ids form the stage graph (a stage's
+  output id is another stage's input id). Column-level lineage is out of scope
+  — it would require SQL parsing — and is deliberately not implemented.
+- The digest pins the exact SQL text that produced the output. A stage's SQL
+  should live in a named, versioned file in the consumer repo; one stage = one
+  job ("copy from raw", "do this mart") rather than one huge inline query.
+- Athena does not report rows affected, so Athena-backed stages record
+  `rows: 0`; bytes and digest still reflect the statements.
 
 ### Workers (`workers/`)
 
@@ -289,6 +328,15 @@ await runTransformation(t, input, ctx, { publish: { s3 }, sleep: async () => {} 
   Parquet writer lands; `iceberg` assets are written as JSONL staging files.
 - `toParquetSchema` is a schema description, not a writer.
 - No CDK/infra; this is the library surface only.
+
+## Orchestration (the single-Lambda boundary)
+
+`runDag` runs as one Lambda invocation, so a multi-stage pipeline is bounded by
+the Lambda timeout. For long nightly pipelines, orchestrate stage-by-stage: a
+Step Functions state machine calls slimlake once per stage (each invocation
+writes its own run row), or run a single slimlake DAG for short jobs. slimlake
+does not ship an SFN orchestrator — the DAG declaration plus the per-stage
+materialization digest is what makes each stage comprehensible on its own.
 
 ## Releasing
 
