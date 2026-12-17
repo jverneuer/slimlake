@@ -143,14 +143,27 @@ interface Transformation<I = unknown, O = unknown> {
   execute(input: I, ctx: RunContext): Promise<O>;
 }
 /** The slice of SQL execution slimlake needs, so any engine can be injected. */
-interface SqlPort { run(statement: string): Promise<{ rowsAffected: number }>; }
+interface SqlPort {
+  run(statement: string): Promise<{ rowsAffected: number }>;
+  runQuery(statement: string): Promise<unknown[]>; // rows keyed by column name
+}
 /** A SQL stage: its statements run in order through an injected `SqlPort`. */
 interface SqlTransformation {
   id: string; inputs: Asset[]; output: Asset; kind: 'sql';
   statements: string[]; worker?: 'event' | 'web'; retry?: RetryPolicy;
 }
-/** One step of a DAG: either a row transformation or a SQL stage. */
-type Step = Transformation<unknown, unknown> | SqlTransformation;
+/**
+ * A data-quality check: runs `query` and asserts on the result. Produces no
+ * data — records no materialization and no output (see below).
+ */
+interface DataQualityTransformation {
+  id: string; inputs: Asset[]; kind: 'check';
+  query: string; maxRows?: number;   // default 0 — fail if more rows come back
+  assert?: (rows: unknown[], ctx: RunContext) => void | Promise<void>;
+  worker?: 'event' | 'web'; retry?: RetryPolicy;
+}
+/** One step of a DAG: a row transformation, a SQL stage, or a data-quality check. */
+type Step = Transformation<unknown, unknown> | SqlTransformation | DataQualityTransformation;
 interface Dag { id: string; steps: Step[] }
 interface DataQualityCheck { id: string; ok: boolean; detail?: string }
 ```
@@ -257,6 +270,11 @@ Athena detail is hardcoded in slimlake's core.
 - `SqlPort.run(statement): Promise<{ rowsAffected }>` — injectable; production
   ships `AthenaSqlPort` (`@aws-sdk/client-athena`) with workgroup/database/
   results-location options.
+- `SqlPort.runQuery(statement): Promise<unknown[]>` — runs a statement and
+  returns its rows, each an object keyed by column name. `AthenaSqlPort`
+  starts the query, polls to a terminal state, and pages `GetQueryResults` on
+  `NextToken` (Athena returns up to 1,000 rows per call). Every value comes
+  back as a string from Athena; the core never interprets values.
 - `runSqlTransformation(t, ctx, deps?)` — emits lineage START, runs the
   statements under the step's retry policy, sums `rowsAffected`, records a
   `Materialization` (digest = sha256 of the joined statements, bytes = statement
@@ -274,6 +292,43 @@ Athena detail is hardcoded in slimlake's core.
   job ("copy from raw", "do this mart") rather than one huge inline query.
 - Athena does not report rows affected, so Athena-backed stages record
   `rows: 0`; bytes and digest still reflect the statements.
+
+### Data-quality checks (`runtime.ts`)
+
+A check step runs a query and asserts on its result — slimlake's answer to
+"run this query and fail if it returns violation rows":
+
+```ts
+{
+  id: 'no-stale-rows';
+  inputs: [curated];              // lineage: the datasets the check reads
+  kind: 'check';
+  query: 'SELECT * FROM curated WHERE stale = true';
+  maxRows: 0;                     // default 0: any row fails the check
+  // or a predicate:
+  assert: (rows, ctx) => {
+    if (rows.length > 0) ctx.assert({ id: 'no-stale-rows', ok: false, detail: `${rows.length} stale rows` });
+  };
+  retry: { attempts: 3, backoff: 'exp', delayMs: 100 };
+}
+```
+
+- `maxRows` (default `0`): fail when the query returns more rows than `maxRows`.
+  A count query (`SELECT count(*) ...`) returns one row, so pair it with a
+  `maxRows` suited to the count or with `assert`.
+- `assert`: a predicate called with `(rows, ctx)`. Report failure by calling
+  `ctx.assert({ ok: false, detail })` from within it, or by throwing.
+- On failure the run stops: `ctx.assert` throws `AssertionError`, the check
+  emits `FAIL`, and `runDag` throws — downstream steps never run.
+- `retry` applies to the query only: a failing query is retried under the
+  step's policy; an assertion failure is not retried (the data won't change
+  between attempts).
+- A check produces no data, so it records **no materialization and no output**:
+  it asserts on datasets the store already holds, and recording a materialization
+  would claim a dataset exists that doesn't. It still emits lineage
+  (`START`/`COMPLETE`/`FAIL`) with its `inputs`, so the check is attributable
+  in OpenLineage, and its inputs order it after the steps that produce them.
+  A check cannot be an input to another step.
 
 ### Workers (`workers/`)
 
