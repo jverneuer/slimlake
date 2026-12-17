@@ -102,6 +102,12 @@ export interface RetryPolicy {
 export interface SqlPort {
   /** Run one statement, returning the rows it affected (port-dependent; Athena reports 0). */
   run(statement: string): Promise<{ rowsAffected: number }>;
+  /**
+   * Run one statement and return its rows, each row an object keyed by column
+   * name. Port-dependent; Athena returns every value as a string. The core
+   * never interprets the values — a check step's `assert` or `maxRows` does.
+   */
+  runQuery(statement: string): Promise<unknown[]>;
 }
 
 /** A row-in/row-out transformation (the original slimlake step). */
@@ -131,8 +137,43 @@ export interface SqlTransformation {
   retry?: RetryPolicy;
 }
 
-/** One step of a DAG: either a row transformation or a SQL stage. */
-export type Step = Transformation<unknown, unknown> | SqlTransformation;
+/**
+ * A data-quality check. It runs `query` through the injected `SqlPort` and
+ * asserts on the result: `maxRows` (default 0 — any row fails) and/or an
+ * `assert` predicate that calls `ctx.assert` (or throws) on failure.
+ *
+ * A check produces no data: it records no materialization and no output, so it
+ * cannot be an input to another step. Its `inputs` are lineage only — the
+ * datasets the query reads — and they still order the check after their
+ * producers in the DAG. Lineage (START/COMPLETE/FAIL) is emitted with those
+ * inputs so the check is attributable in OpenLineage even though it writes
+ * nothing.
+ */
+export interface DataQualityTransformation {
+  id: string;
+  /** The datasets the query reads — lineage and ordering only, never validated as rows. */
+  inputs: Asset[];
+  kind: 'check';
+  /** A statement that returns violation rows (or a single count row). */
+  query: string;
+  /** Fail when the query returns more than this many rows. Defaults to 0. */
+  maxRows?: number;
+  /**
+   * Predicate form: called with the query rows and the run context. A failure
+   * is reported by calling `ctx.assert({ ok: false, detail })` from within it,
+   * or by throwing. Not retried on failure — same as `Transformation` and
+   * `SqlTransformation` assertion failures.
+   */
+  assert?: (rows: unknown[], ctx: RunContext) => void | Promise<void>;
+  worker?: 'event' | 'web';
+  retry?: RetryPolicy;
+}
+
+/** One step of a DAG: a row transformation, a SQL stage, or a data-quality check. */
+export type Step =
+  | Transformation<unknown, unknown>
+  | SqlTransformation
+  | DataQualityTransformation;
 
 export interface Dag {
   id: string;

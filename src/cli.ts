@@ -153,6 +153,11 @@ async function cmdPlan(args: readonly string[]): Promise<number> {
   for (const step of topologicalOrder(dag)) {
     const inputs =
       step.inputs.map((asset) => `${asset.id} (${asset.uri})`).join(', ') || '(none)';
+    // A check declares no output: it asserts on a query and records nothing.
+    if (step.kind === 'check') {
+      console.log(`  ${step.id}: ${inputs} -> (check) ${step.query}`);
+      continue;
+    }
     const partition =
       step.output.partition === undefined ? '' : ` partition=${step.output.partition.join('/')}`;
     console.log(

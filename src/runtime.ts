@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import type {
   Asset,
   Dag,
+  DataQualityTransformation,
   DatasetSpec,
   Materialization,
   RunContext,
@@ -322,15 +323,109 @@ export async function runSqlTransformation(
 }
 
 /**
+ * Run one data-quality check: emit lineage START, run `query` through the
+ * injected `SqlPort` under the step's retry policy, evaluate `maxRows` (default
+ * 0 — any row fails) and/or the `assert` predicate, then emit COMPLETE (or
+ * FAIL). Throws whatever the query or the assertion threw once retries are
+ * exhausted.
+ *
+ * A check produces no data: it records no materialization and no output. The
+ * query runs against the store the port talks to; slimlake neither publishes
+ * rows nor registers a Glue table for a check. Its `inputs` are lineage and
+ * ordering only — they are declared on the START event and still make the check
+ * run after the steps that produce them.
+ */
+export async function runDataQualityTransformation(
+  transformation: DataQualityTransformation,
+  ctx: RunContext,
+  deps: RuntimeDependencies | undefined = undefined,
+): Promise<void> {
+  const job = jobOf(transformation);
+  try {
+    await emitBestEffort(ctx, {
+      eventType: 'START',
+      runId: ctx.runId,
+      ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
+      job,
+      inputs: inputDatasets(transformation),
+      outputs: [],
+    });
+
+    const port = deps?.sql;
+    if (port === undefined || typeof port.runQuery !== 'function') {
+      throw new Error(`check step "${transformation.id}" needs a SqlPort with runQuery (deps.sql)`);
+    }
+
+    const policy = transformation.retry;
+    const attempts = policy?.attempts ?? 1;
+    if (attempts < 1) throw new Error('retry.attempts must be at least 1');
+    const baseDelay = policy?.delayMs ?? 1000;
+    const sleepFn = deps?.sleep ?? defaultSleep;
+
+    let rows: unknown[] = [];
+    let succeeded = false;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        rows = await port.runQuery(transformation.query);
+        succeeded = true;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (error instanceof AssertionError) throw error;
+        if (attempt >= attempts) break;
+        const delay = policy?.backoff === 'exp' ? baseDelay * 2 ** (attempt - 1) : baseDelay;
+        await sleepFn(delay);
+      }
+    }
+    if (!succeeded) throw lastError;
+
+    const maxRows = transformation.maxRows ?? 0;
+    if (rows.length > maxRows) {
+      ctx.assert({
+        id: transformation.id,
+        ok: false,
+        detail: `check "${transformation.id}" returned ${rows.length} rows, maxRows is ${maxRows}`,
+      });
+    }
+    if (transformation.assert !== undefined) {
+      await transformation.assert(rows, ctx);
+    }
+
+    await emitBestEffort(ctx, {
+      eventType: 'COMPLETE',
+      runId: ctx.runId,
+      ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
+      job,
+      inputs: inputDatasets(transformation),
+      outputs: [],
+    });
+  } catch (error) {
+    await emitBestEffort(ctx, {
+      eventType: 'FAIL',
+      runId: ctx.runId,
+      ...(ctx.parentRunId === undefined ? {} : { parentRunId: ctx.parentRunId }),
+      job,
+      inputs: inputDatasets(transformation),
+      outputs: [],
+      errorMessage: errorMessage(error),
+    });
+    throw error;
+  }
+}
+
+/**
  * Kahn's algorithm over the asset-id edges between steps. A step depends on
  * another when one of its input asset ids equals the other step's output id.
+ * A check step declares no output, so it registers nothing — but its inputs
+ * still make it run after their producers.
  */
 export function topologicalOrder(dag: Dag): Step[] {
   const steps = dag.steps;
   const indexByOutputId = new Map<string, number>();
   for (let index = 0; index < steps.length; index += 1) {
     const step = steps[index];
-    if (step !== undefined) indexByOutputId.set(step.output.id, index);
+    if (step !== undefined && step.kind !== 'check') indexByOutputId.set(step.output.id, index);
   }
 
   const indegree: number[] = steps.map(() => 0);
@@ -406,7 +501,6 @@ export async function runDag(
 
   const produced = new Map<string, unknown>();
   let lastOutput: unknown;
-  let hasOutput = false;
   for (const step of order) {
     if (step.kind === 'sql') {
       // A SQL stage owns its output's schema: slimlake neither publishes rows
@@ -416,7 +510,12 @@ export async function runDag(
       const output = { rowsAffected };
       produced.set(step.output.id, output);
       lastOutput = output;
-      hasOutput = true;
+      continue;
+    }
+    if (step.kind === 'check') {
+      // A check produces nothing: no output is recorded, so nothing can
+      // consume it. Its inputs are lineage and ordering only.
+      await runDataQualityTransformation(step, ctx, deps);
       continue;
     }
     const stepInput = resolveStepInput(step, produced, input);
@@ -430,8 +529,6 @@ export async function runDag(
     const output = await runTransformation(step, stepInput, ctx, deps, inputIsSqlMarker);
     produced.set(step.output.id, output);
     lastOutput = output;
-    hasOutput = true;
   }
-  if (!hasOutput) throw new Error(`dag "${dag.id}" produced no output`);
   return lastOutput;
 }

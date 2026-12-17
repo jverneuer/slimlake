@@ -2,7 +2,16 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import {
+  GetQueryExecutionCommand,
+  GetQueryResultsCommand,
+  QueryExecutionState,
+  StartQueryExecutionCommand,
+} from '@aws-sdk/client-athena';
+import type { AthenaClient as AthenaClientType } from '@aws-sdk/client-athena';
+
+import {
   SchemaError,
+  AthenaSqlPort,
   createRunContext,
   runDag,
   runSqlTransformation,
@@ -313,5 +322,165 @@ describe('runDagRequest with SQL stages', () => {
     expect(run?.materializations.map((m) => m.assetId)).toEqual(['staged', 'mart']);
     const runs = await store.listRuns({ jobId: 'nightly' });
     expect(runs).toHaveLength(1);
+  });
+});
+
+describe('AthenaSqlPort', () => {
+  class FakeAthenaClient {
+    readonly calls: string[] = [];
+    state = QueryExecutionState.SUCCEEDED;
+    stateChangeReason = '';
+    pages: Array<{
+      ResultSet?: {
+        ResultSetMetadata?: { ColumnInfo?: Array<{ Name?: string }> };
+        Rows?: Array<{ Data?: Array<{ VarCharValue?: string }> }>;
+      };
+      NextToken?: string;
+    }> = [];
+
+    async send(command: unknown): Promise<unknown> {
+      this.calls.push(command.constructor.name);
+      if (command instanceof StartQueryExecutionCommand) {
+        return { QueryExecutionId: 'qe-1' };
+      }
+      if (command instanceof GetQueryExecutionCommand) {
+        return {
+          QueryExecution: { Status: { State: this.state, StateChangeReason: this.stateChangeReason } },
+        };
+      }
+      if (command instanceof GetQueryResultsCommand) {
+        return this.pages.shift() ?? { ResultSet: { Rows: [] } };
+      }
+      return {};
+    }
+  }
+
+  function portWith(client: FakeAthenaClient): AthenaSqlPort {
+    return new AthenaSqlPort({
+      client: client as unknown as AthenaClientType,
+      database: 'db',
+      workgroup: 'wg',
+      resultsLocation: 's3://bucket/results/',
+      pollIntervalMs: 0,
+    });
+  }
+
+  it('skips the header row even when ColumnInfo is present (Athena repeats it as row 0)', async () => {
+    const client = new FakeAthenaClient();
+    client.pages = [
+      {
+        ResultSet: {
+          ResultSetMetadata: { ColumnInfo: [{ Name: 'id' }, { Name: 'amount' }] },
+          Rows: [
+            { Data: [{ VarCharValue: 'id' }, { VarCharValue: 'amount' }] }, // row 0: repeated header
+            { Data: [{ VarCharValue: '1' }, { VarCharValue: '10' }] },
+            { Data: [{ VarCharValue: '2' }, { VarCharValue: '20' }] },
+          ],
+        },
+      },
+    ];
+    const rows = await portWith(client).runQuery('SELECT id, amount FROM t');
+
+    expect(client.calls).toEqual([
+      'StartQueryExecutionCommand',
+      'GetQueryExecutionCommand',
+      'GetQueryResultsCommand',
+    ]);
+    // column names come from ColumnInfo; row 0 is the repeated header, not data
+    expect(rows).toEqual([
+      { id: '1', amount: '10' },
+      { id: '2', amount: '20' },
+    ]);
+  });
+
+  it('falls back to the first result row as the column header when there is no metadata', async () => {
+    const client = new FakeAthenaClient();
+    client.pages = [
+      {
+        ResultSet: {
+          Rows: [
+            { Data: [{ VarCharValue: 'id' }, { VarCharValue: 'amount' }] },
+            { Data: [{ VarCharValue: '1' }, { VarCharValue: '10' }] },
+          ],
+        },
+      },
+    ];
+    const rows = await portWith(client).runQuery('SELECT id, amount FROM t');
+
+    expect(rows).toEqual([{ id: '1', amount: '10' }]);
+  });
+
+  it('paginates on NextToken until the last page', async () => {
+    const client = new FakeAthenaClient();
+    client.pages = [
+      {
+        ResultSet: {
+          ResultSetMetadata: { ColumnInfo: [{ Name: 'id' }] },
+          Rows: [
+            { Data: [{ VarCharValue: 'id' }] }, // row 0: repeated header
+            { Data: [{ VarCharValue: '1' }] },
+            { Data: [{ VarCharValue: '2' }] },
+          ],
+        },
+        NextToken: 'token-2',
+      },
+      {
+        ResultSet: {
+          ResultSetMetadata: { ColumnInfo: [{ Name: 'id' }] },
+          Rows: [{ Data: [{ VarCharValue: '3' }] }],
+        },
+      },
+    ];
+    const rows = await portWith(client).runQuery('SELECT id FROM t');
+
+    expect(rows).toEqual([{ id: '1' }, { id: '2' }, { id: '3' }]);
+    expect(client.calls.filter((name) => name === 'GetQueryResultsCommand')).toHaveLength(2);
+  });
+
+  it('falls back to the first result row as the column header when there is no metadata', async () => {
+    const client = new FakeAthenaClient();
+    client.pages = [
+      {
+        ResultSet: {
+          Rows: [
+            { Data: [{ VarCharValue: 'id' }, { VarCharValue: 'amount' }] },
+            { Data: [{ VarCharValue: '1' }, { VarCharValue: '10' }] },
+          ],
+        },
+      },
+    ];
+    const rows = await portWith(client).runQuery('SELECT id, amount FROM t');
+
+    expect(rows).toEqual([{ id: '1', amount: '10' }]);
+  });
+
+  it('returns no rows for an empty result set', async () => {
+    const client = new FakeAthenaClient();
+    client.pages = [{ ResultSet: { ResultSetMetadata: { ColumnInfo: [{ Name: 'id' }] }, Rows: [] } }];
+    const rows = await portWith(client).runQuery('SELECT id FROM t WHERE false');
+
+    expect(rows).toEqual([]);
+  });
+
+  it('run still returns rowsAffected: 0 on success', async () => {
+    const client = new FakeAthenaClient();
+    const result = await portWith(client).run('CREATE TABLE t AS SELECT 1');
+
+    expect(result).toEqual({ rowsAffected: 0 });
+  });
+
+  it('throws on a failed query, naming the execution and the reason', async () => {
+    const client = new FakeAthenaClient();
+    client.state = QueryExecutionState.FAILED;
+    client.stateChangeReason = 'Invalid column';
+    await expect(portWith(client).runQuery('SELECT nope FROM t')).rejects.toThrow(
+      'Athena query qe-1 FAILED: Invalid column',
+    );
+  });
+
+  it('throws on a cancelled query', async () => {
+    const client = new FakeAthenaClient();
+    client.state = QueryExecutionState.CANCELLED;
+    await expect(portWith(client).run('DROP TABLE t')).rejects.toThrow('Athena query qe-1 CANCELLED: ');
   });
 });
